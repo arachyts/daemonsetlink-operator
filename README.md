@@ -29,8 +29,16 @@ helm install dslink-prod dslink-repo/daemonsetlink-operator --namespace kube-sys
 
 ## Installing using raw manifests
 
+Latest release:
+
 ```sh
 kubectl apply -f https://arachyts.github.io/daemonsetlink-operator/install.yaml
+```
+
+Specific release (replace `v0.1.6` with the target version):
+
+```sh
+kubectl apply -f https://github.com/arachyts/daemonsetlink-operator/releases/download/v0.1.6/install.yaml
 ```
 
 This will install CRDs, permissions, and create a deployment in the `kube-system` namespace.
@@ -40,7 +48,7 @@ You can then configure `DaemonSetLink` objects to start tracking specific source
 ## Getting Started - Advanced
 
 ### Prerequisites
-- go version v1.22.0+
+- go version v1.24.0+
 - docker version 17.03+.
 - kubectl version v1.11.3+.
 - Access to a Kubernetes v1.11.3+ cluster.

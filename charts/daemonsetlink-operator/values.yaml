@@ -4,7 +4,8 @@ nameOverride: "dslink-operator"
 image:
   repository: "public.ecr.aws/b1b3q5p7/operators.artnetlab.tech/dslink"
   pullPolicy: IfNotPresent
-  tag: v0.1.5
+  # Overrides the image tag whose default is the chart appVersion.
+  tag: ""
 replicaCount: 1
 resources:
   limits:
