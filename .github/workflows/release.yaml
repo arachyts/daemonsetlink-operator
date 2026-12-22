@@ -78,9 +78,9 @@ jobs:
           go vet ./...
 
       - name: Run golangci-lint
-        uses: golangci/golangci-lint-action@v6
+        uses: golangci/golangci-lint-action@v10
         with:
-          version: v1.64.8
+          version: latest
 
       - name: Run controller tests
         run: make test
