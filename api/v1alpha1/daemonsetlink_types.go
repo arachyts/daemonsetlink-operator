@@ -82,8 +82,8 @@ type DaemonSetLinkStatus struct {
 	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type"`
 }
 
-//+kubebuilder:object:root=true
-//+kubebuilder:subresource:status
+// +kubebuilder:object:root=true
+// +kubebuilder:subresource:status
 
 // DaemonSetLink is the Schema for the daemonsetlinks API
 type DaemonSetLink struct {

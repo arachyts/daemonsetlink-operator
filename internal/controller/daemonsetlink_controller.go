@@ -397,7 +397,7 @@ func getSourceKind(obj client.Object) string {
 	// If GVK doesn't have Kind (common in tests), use reflection
 	if sourceKind == "" {
 		objType := reflect.TypeOf(obj)
-		if objType.Kind() == reflect.Ptr {
+		if objType.Kind() == reflect.Pointer {
 			objType = objType.Elem()
 		}
 		sourceKind = objType.Name() // e.g., "Deployment", "StatefulSet"
