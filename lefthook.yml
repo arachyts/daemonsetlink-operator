@@ -1,0 +1,42 @@
+pre-commit:
+  parallel: true
+  commands:
+    gofmt:
+      glob: "*.go"
+      run: |
+        UNFORMATTED=$(gofmt -l {staged_files})
+        if [ -n "$UNFORMATTED" ]; then
+          echo "Unformatted Go files:"
+          echo "$UNFORMATTED"
+          exit 1
+        fi
+    go-vet:
+      glob: "*.go"
+      run: go vet ./...
+    golangci-lint:
+      glob: "*.go"
+      run: golangci-lint run
+    helm-lint:
+      glob: "charts/**"
+      run: helm lint charts/daemonsetlink-operator
+    actionlint:
+      glob: ".github/workflows/*.{yml,yaml}"
+      run: actionlint
+
+pre-push:
+  parallel: false
+  commands:
+    golangci-lint:
+      run: golangci-lint run
+    test:
+      run: make test
+    govulncheck:
+      run: govulncheck ./...
+    crd-sync:
+      run: make check-crd-sync
+    helm-check:
+      run: |
+        helm lint charts/daemonsetlink-operator
+        helm template dslink-local charts/daemonsetlink-operator > /dev/null
+    actionlint:
+      run: actionlint
