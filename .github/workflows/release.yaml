@@ -1,221 +1,233 @@
-name: Create and publish release
+name: Release
 
 on:
   push:
-    branches:
-      - 'release-v*.*.*'
-  # Allow manual triggering
+    tags:
+      - 'v*.*.*'
   workflow_dispatch:
     inputs:
-      branch_to_release:
-        description: 'The release branch to process (e.g. release-v0.1.1)'
+      tag:
+        description: 'Existing Git tag to release (e.g. v0.1.6)'
         required: true
         type: string
 
+permissions:
+  contents: read
+
 env:
-  AWS_REGION: us-east-1 # Public ECR uses us-east-1
+  AWS_REGION: us-east-1
   REGISTRY: public.ecr.aws/b1b3q5p7/operators.artnetlab.tech
   IMAGE_NAME: dslink
   BUILD_PLATFORMS: linux/amd64,linux/arm64
-  CHART_PATH: charts/daemonsetlink-operator/Chart.yaml
+  CHART_NAME: daemonsetlink-operator
+  CHART_DIR: charts/daemonsetlink-operator
 
 jobs:
-  pre-flight-checks:
-    name: Run Go linters and tests
+  verify:
+    name: Validate tag and run checks
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
+    outputs:
+      tag: ${{ steps.parse_tag.outputs.tag }}
+      version: ${{ steps.parse_tag.outputs.version }}
     steps:
-      - name: Checkout code
+      - name: Parse and validate release tag
+        id: parse_tag
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ github.event.inputs.tag }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$REF_NAME"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: Invalid tag '$TAG'. Expected format vMAJOR.MINOR.PATCH (e.g. v0.1.6)."
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Releasing tag=${TAG} (chart version=${VERSION})"
+
+      - name: Checkout tagged commit
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.branch_to_release || github.ref }}
+          ref: ${{ steps.parse_tag.outputs.tag }}
 
-      - name: Check chart version # Has to be manually changed during the release
-        run: |
-          # For 'workflow_dispatch', the ref is the input. For 'push', it's the branch name.
-          REF=${{ github.event_name == 'workflow_dispatch' && github.event.inputs.branch_to_release || github.ref_name }}
-          # Strips 'release-v' prefix to get the version (e.g., release-v0.1.0 -> 0.1.0)
-          BRANCH_VERSION="${REF#release-v}"
-          echo "ℹ️ Extracted version from branch: $BRANCH_VERSION"
-          
-          # Check if the Chart.yaml file actually exists before proceeding
-          if [ ! -f "$CHART_PATH" ]; then
-            echo "❌ Error: Chart file not found at $CHART_PATH"
-            exit 1
-          fi
-
-          # Extract the 'version' from the Chart.yaml file using the env var
-          CHART_VERSION=$(grep '^version:' $CHART_PATH | awk '{print $2}')
-          echo "ℹ️ Found version in Chart.yaml: $CHART_VERSION"
-
-          # Compare the two versions. If they do not match, exit with an error code.
-          if [ "$BRANCH_VERSION" != "$CHART_VERSION" ]; then
-            echo "❌ Error: Branch version ($BRANCH_VERSION) does not match Chart version ($CHART_VERSION)."
-            echo "Please update the 'version' in $CHART_PATH to match the release branch."
-            exit 1
-          fi
-
-          echo "✅ Success: Branch version and Chart version match."
-
-      - name: Configure Go
+      - name: Set up Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.24'
+          go-version-file: go.mod
           cache: true
 
-      - name: Run go fmt check
-        run: |
-          echo "Running recursive go fmt..."
-          go fmt ./...
+      - name: Set up Helm
+        uses: azure/setup-helm@v4
+        with:
+          version: latest
 
-          echo "Checking for uncommitted formatting changes..."
-          if git diff --exit-code; then
-            echo "SUCCESS: Code fmt check pass"
-          else
-            echo "FAIL: Code is not formatted"
+      - name: Check Go formatting and vet
+        run: |
+          UNFORMATTED=$(gofmt -l .)
+          if [ -n "$UNFORMATTED" ]; then
+            echo "Unformatted Go files:"
+            echo "$UNFORMATTED"
             exit 1
           fi
+          go vet ./...
 
-      - name: Run go vet
-        run: go vet ./...
-
-      - name: Install setup-envtest
-        run: go install sigs.k8s.io/controller-runtime/tools/setup-envtest@latest
+      - name: Run golangci-lint
+        uses: golangci/golangci-lint-action@v6
+        with:
+          version: v1.64.8
 
       - name: Run controller tests
         run: make test
-  
-  build-and-push-controller-image:
-    name: Build and push controller container image
+
+      - name: Run govulncheck
+        run: |
+          go install golang.org/x/vuln/cmd/govulncheck@latest
+          govulncheck ./...
+
+      - name: Lint Helm chart and verify CRD sync
+        run: |
+          helm lint "${{ env.CHART_DIR }}"
+          make check-crd-sync
+
+  build-and-push-image:
+    name: Build, scan, and push controller image
     runs-on: ubuntu-latest
-    needs: pre-flight-checks
+    needs: verify
     permissions:
       contents: read
       id-token: write
     outputs:
-      image_tag: ${{ steps.build-and-push.outputs.image_tag }}
-      version: ${{ steps.get_version.outputs.VERSION }}
-
+      image_ref: ${{ steps.meta.outputs.image_ref }}
     steps:
-      - name: Checkout code
+      - name: Checkout tagged commit
         uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.verify.outputs.tag }}
 
-      - name: Get Version from Branch
-        id: get_version
+      - name: Set image metadata
+        id: meta
         run: |
-          # For 'workflow_dispatch', the ref is the input. For 'push', it's the branch name.
-          REF=${{ github.event_name == 'workflow_dispatch' && github.event.inputs.branch_to_release || github.ref_name }}
-          # Strips 'release-' prefix to get the version (e.g., release-v0.1.0 -> v0.1.0)
-          VERSION=${REF#release-}
-          echo "VERSION=$VERSION" >> $GITHUB_ENV
-          echo "VERSION=$VERSION" >> $GITHUB_OUTPUT
+          IMAGE_REF="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ needs.verify.outputs.tag }}"
+          echo "image_ref=${IMAGE_REF}" >> "$GITHUB_OUTPUT"
 
-      - name: Configure AWS Credentials via OIDC
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build local image for vulnerability scan
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: dslink:release-scan
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Configure AWS credentials via OIDC
         uses: aws-actions/configure-aws-credentials@v4
         with:
           role-to-assume: arn:aws:iam::474668383294:role/GitHubECRPusher
           aws-region: ${{ env.AWS_REGION }}
 
-      - name: Log in to Amazon ECR
-        id: login-ecr
+      - name: Log in to Amazon ECR Public
         uses: aws-actions/amazon-ecr-login@v2
         with:
           registry-type: public
 
-      - name: Set up QEMU for multi-platform builds
-        uses: docker/setup-qemu-action@v3
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ env.BUILD_PLATFORMS }}
+          push: true
+          tags: ${{ steps.meta.outputs.image_ref }}
+          provenance: false
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build and push controller image
-        id: build-and-push
-        run: |
-          IMAGE_TAG="${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ env.VERSION }}"
-
-          make docker-buildx IMG=${IMAGE_TAG} PLATFORMS=${{ env.BUILD_PLATFORMS }}
-
-          echo "image_tag=${IMAGE_TAG}" >> $GITHUB_OUTPUT
-
-  create-release:
-    name: Update manifests and create release
+  publish-release:
+    name: Package Helm chart, install.yaml, and publish release
     runs-on: ubuntu-latest
-    needs: build-and-push-controller-image
+    needs: [verify, build-and-push-image]
     permissions:
       contents: write
-      pull-requests: write
-
     steps:
-      - name: Checkout code
+      - name: Checkout tagged commit
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.branch_to_release || github.ref_name }}
-          # We need full history for chart-releaser's changelog generation
-          fetch-depth: 0
+          ref: ${{ needs.verify.outputs.tag }}
 
-      - name: Configure Git
-        run: |
-          git config user.name "$GITHUB_ACTOR"
-          git config user.email "$GITHUB_ACTOR@users.noreply.github.com"
-
-      - name: Install yq for Makefile
-        uses: mikefarah/yq@v4
-
-      - name: Get Chart Information
-        id: get_chart_info
-        run: |
-          CHART_NAME=$(yq e '.name' charts/daemonsetlink-operator/Chart.yaml)
-          CHART_VERSION=$(yq e '.version' charts/daemonsetlink-operator/Chart.yaml)
-          TAG_NAME="${CHART_NAME}-${CHART_VERSION}"
-          echo "Constructed Tag Name: $TAG_NAME"
-          echo "tag_name=${TAG_NAME}" >> $GITHUB_OUTPUT
-
-      - name: Update helm charts and kubernetes manifests
-        run: |
-          IMAGE_TAG=${{ needs.build-and-push-controller-image.outputs.image_tag }}
-          VERSION=${{ needs.build-and-push-controller-image.outputs.version }}
-
-          make update-release-sources IMG=$IMAGE_TAG VERSION=$VERSION
-
-      - name: Commit and Push
-        run: |
-          # Commit changes if any
-          if ! git diff --quiet; then
-            git add .
-            git commit -m "chore(release): Update manifests for version ${{ needs.build-and-push-controller-image.outputs.version }}"
-            git push
-          else
-            echo "No manifest changes to commit."
-          fi
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
 
       - name: Set up Helm
-        uses: azure/setup-helm@v4 
+        uses: azure/setup-helm@v4
         with:
-          version: 'latest'
+          version: latest
 
-      - name: Run chart-releaser
-        uses: helm/chart-releaser-action@v1.6.0
+      - name: Build consolidated install.yaml
+        run: |
+          make build-installer IMG="${{ needs.build-and-push-image.outputs.image_ref }}"
+          grep -q "${{ needs.build-and-push-image.outputs.image_ref }}" dist/install.yaml
+
+      - name: Package Helm chart
+        run: |
+          make helm-package \
+            VERSION="${{ needs.verify.outputs.version }}" \
+            APP_VERSION="${{ needs.verify.outputs.tag }}"
+          CHART_PKG="dist/${{ env.CHART_NAME }}-${{ needs.verify.outputs.version }}.tgz"
+          helm template dslink "$CHART_PKG" | grep -q "${{ needs.build-and-push-image.outputs.image_ref }}"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ needs.verify.outputs.tag }}"
+          CHART_PKG="dist/${{ env.CHART_NAME }}-${{ needs.verify.outputs.version }}.tgz"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$CHART_PKG" dist/install.yaml --clobber
+          else
+            gh release create "$TAG" "$CHART_PKG" dist/install.yaml \
+              --title "$TAG" \
+              --generate-notes
+          fi
+
+      - name: Checkout gh-pages branch
+        uses: actions/checkout@v4
         with:
-          charts_dir: "charts"
-        env:
-          CR_TOKEN: "${{ secrets.GITHUB_TOKEN }}"
+          ref: gh-pages
+          path: gh-pages
+          fetch-depth: 1
 
-      - name: Upload install.yaml to GitHub Release
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Update Helm repo index and install.yaml on gh-pages
         run: |
-          gh release upload ${{ steps.get_chart_info.outputs.tag_name }} dist/install.yaml --clobber
-          
-      - name: Create Pull Request back to main
-        # This step runs only if the trigger was a branch push
-        if: github.event_name == 'push'
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          echo "Creating PR to merge ${{ github.ref_name }} into main"
-          gh pr create \
-            --base main \
-            --head ${{ github.ref_name }} \
-            --title "Release: Merge ${{ steps.chart_release.outputs.tag_name }} into main" \
-            --body "This PR merges the final version-bumped manifests and chart from the release branch back into the main branch."
+          TAG="${{ needs.verify.outputs.tag }}"
+          CHART_PKG="dist/${{ env.CHART_NAME }}-${{ needs.verify.outputs.version }}.tgz"
+          mkdir -p chart-dist
+          cp "$CHART_PKG" chart-dist/
+
+          helm repo index chart-dist \
+            --url "https://github.com/${{ github.repository }}/releases/download/${TAG}" \
+            --merge gh-pages/index.yaml
+
+          cp chart-dist/index.yaml gh-pages/index.yaml
+          cp dist/install.yaml gh-pages/install.yaml
+
+          cd gh-pages
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if [ -n "$(git status --porcelain)" ]; then
+            git add index.yaml install.yaml
+            git commit -m "chore(release): publish ${TAG} chart index and install.yaml"
+            git push origin gh-pages
+          else
+            echo "No changes to publish on gh-pages."
+          fi

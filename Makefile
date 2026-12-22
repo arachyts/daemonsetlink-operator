@@ -160,13 +160,10 @@ docker-push: ## Push docker image with the manager.
 PLATFORMS ?= linux/arm64,linux/amd64
 .PHONY: docker-buildx
 docker-buildx: ## Build and push docker image for the manager for cross-platform support
-	# copy existing Dockerfile and insert --platform=${BUILDPLATFORM} into Dockerfile.cross, and preserve the original Dockerfile
-	sed -e '1 s/\(^FROM\)/FROM --platform=\$$\{BUILDPLATFORM\}/; t' -e ' 1,// s//FROM --platform=\$$\{BUILDPLATFORM\}/' Dockerfile > Dockerfile.cross
 	$(CONTAINER_TOOL) buildx create --name daemonsetlink-operator-builder
 	$(CONTAINER_TOOL) buildx use daemonsetlink-operator-builder
-	$(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) --tag ${IMG} -f Dockerfile.cross .
+	$(CONTAINER_TOOL) buildx build --push --platform=$(PLATFORMS) --tag ${IMG} .
 	$(CONTAINER_TOOL) buildx rm daemonsetlink-operator-builder
-	rm Dockerfile.cross
 
 .PHONY: build-installer
 build-installer: manifests generate kustomize ## Generate a consolidated YAML with CRDs and deployment.
@@ -174,16 +171,17 @@ build-installer: manifests generate kustomize ## Generate a consolidated YAML wi
 	cd config/manager && $(KUSTOMIZE) edit set image controller=${IMG}
 	$(KUSTOMIZE) build config/default > dist/install.yaml
 
-.PHONY: update-helm-sources
-update-helm-sources: ## Updates the Helm chart's appVersion and image tag. The chart 'version' must be updated manually.
-	@echo "--- Updating Helm chart to version $(VERSION) with image $(IMG) ---"
-	yq e -i '.appVersion = strenv(VERSION)' charts/$(PROJECT_NAME)/Chart.yaml
-	yq e -i '.image.repository = "$(shell echo ${IMG} | rev | cut -d: -f2- | rev)"' charts/$(PROJECT_NAME)/values.yaml
-	yq e -i '.image.tag = "$(shell echo ${IMG} | rev | cut -d: -f1 | rev)"' charts/$(PROJECT_NAME)/values.yaml
+APP_VERSION ?= v$(VERSION)
+.PHONY: helm-package
+helm-package: ## Package the Helm chart with VERSION and APP_VERSION into dist/.
+	mkdir -p dist
+	helm package charts/$(PROJECT_NAME) --version $(VERSION) --app-version $(APP_VERSION) --destination dist
 
-.PHONY: update-release-sources
-update-release-sources: build-installer update-helm-sources
-	@echo "All source manifests have been updated for commit."
+.PHONY: check-crd-sync
+check-crd-sync: manifests ## Verify that the Helm chart CRD spec matches the generated Kustomize CRD spec.
+	@diff -u \
+		<(awk '/^spec:/{flag=1} flag' config/crd/bases/operators.artnetlab.tech_daemonsetlinks.yaml) \
+		<(awk '/^spec:/{flag=1} /^{{- end -}}/{flag=0} flag' charts/$(PROJECT_NAME)/templates/crds.yaml)
 
 ##@ Deployment
 
@@ -226,7 +224,7 @@ GOLANGCI_LINT = $(LOCALBIN)/golangci-lint
 KUSTOMIZE_VERSION ?= v5.4.3
 CONTROLLER_TOOLS_VERSION ?= v0.16.1
 ENVTEST_VERSION ?= release-0.19
-GOLANGCI_LINT_VERSION ?= v1.59.1
+GOLANGCI_LINT_VERSION ?= v1.64.8
 
 .PHONY: kustomize
 kustomize: $(KUSTOMIZE) ## Download kustomize locally if necessary.
